@@ -1,29 +1,28 @@
 # 🤖 antigravity-telegram-bridge
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![Tests](https://img.shields.io/badge/tests-180%20passed-brightgreen.svg)](./tests)
+[![Tests](https://img.shields.io/badge/tests-194%20passed-brightgreen.svg)](./tests)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
 [![systemd](https://img.shields.io/badge/supervisor-systemd--user-lightgrey.svg)](https://systemd.io/)
 [![CLI](https://img.shields.io/badge/backend-Antigravity%20%28agy%29-ff69b4.svg)](https://antigravity.google)
+[![Codex CLI](https://img.shields.io/badge/backend-Codex-2563eb.svg)](https://github.com/openai/codex)
 
-Chat with the [Antigravity CLI](https://antigravity.google) (`agy`) from Telegram.
+Use [Antigravity](https://antigravity.google) and [Codex CLI](https://github.com/openai/codex) from one self-hosted Telegram bot. Send `/agent codex` to switch to Codex or `/agent agy` to return to Antigravity. Send `/agent` for buttons.
 
-Forked from `hah23255/kimi-to-im` and adapted to drive Google's `agy` CLI instead of the `kimi` CLI. Each Telegram chat gets its own `agy` project/working directory so sessions persist across messages while staying isolated from one another.
+**Switching affects every chat.** A settings admin chooses the agent, mode and model settings for all current and future chats. Each chat has its own working directory. Both agents can see the files in that directory, but each keeps a separate conversation. Switching back resumes that agent’s session.
 
-**Self-hosted · single-user / trusted-group · Python · systemd-supervised · webhook-ready**
+[Install the bridge](#quickstart) · [Set up Codex](#set-up-codex) · [Configure access](#configuration) · [Telegram commands](#text-commands)
 
----
-
-### What it is
-A Telegram bridge daemon for the Google Antigravity CLI (`agy`), allowing persistent, isolated code editing sessions over Telegram chats. Version: `0.2.2`.
+Forked from `hah23255/kimi-to-im`. Version `0.2.2`.
 
 ### Features
 | Feature | Status |
 |---|---|
+| Codex via a persistent `codex app-server` per active chat, with thread resumption, image input and live progress | ✅ |
 | Telegram ↔ `agy` messaging (persistent `stream-json` worker pool + live throttled progress streaming, idle TTL & auto-respawn) | ✅ |
 | Per-chat project isolation (`--new-project` / `--continue`) + managed `GEMINI.md` (`agy.system_prompt`) sync | ✅ |
 | Dynamic `agy models` sync + inline keyboards (`/model`, `/mode`, `/settings`, `/reset`) | ✅ |
-| Compact HTML `/usage` quota progress bars with reset countdown | ✅ |
+| `/usage` for the selected agent’s quota and reset times | ✅ |
 | Auto-compaction threshold (`AGY_CLI_AUTO_COMPACT_OVERRIDE`) & custom `--settings` JSON | ✅ |
 | Photo + document upload with strictest-wins MIME & longest-extension routing (`pass`/`warn`/`hold`/`block`) + post-download size check | ✅ |
 | Outbound image delivery via per-chat `.bridge-outbox/` (`sendPhoto` with `sendDocument` fallback, archive to `.sent/`, auto-cleanup) | ✅ |
@@ -36,7 +35,7 @@ A Telegram bridge daemon for the Google Antigravity CLI (`agy`), allowing persis
 | Webhook mode with `127.0.0.1` default bind, constant-time secret-token verification & chunked encoding support | ✅ |
 | Health endpoint (`/health`) and Prometheus metrics (`/metrics`) | ✅ |
 | `systemd --user` service + `agy` plugin tool (`bridge start/stop/status/logs/setup`) | ✅ |
-| Full pytest suite (180 tests, 100% pass) | ✅ |
+| Full pytest suite (194 tests) | ✅ |
 
 ### Quickstart
 
@@ -68,7 +67,37 @@ You need: Linux with `systemd --user`, Python ≥3.11, `uv`, a working `agy` CLI
    systemctl --user start antigravity-telegram-bridge.service
    ```
 
-For the full step-by-step guide see `docs/deployment.md`. Day-to-day operations are in `docs/operations.md`.
+Send `/status` to the bot. New installations start with `agy`. See [Deployment](docs/deployment.md) and [Operations](docs/operations.md) for service management.
+
+### Set up Codex
+
+1. Install [Codex CLI](https://github.com/openai/codex#installation) and sign in as the Linux user running the bridge. Keep `agy` installed for bridge startup.
+2. Run `command -v codex`. If the executable is outside the service’s `PATH`, run `systemctl --user edit antigravity-telegram-bridge.service` and add the following lines, replacing the path with the command’s output.
+
+   ```ini
+   [Service]
+   Environment=CODEX_BIN=/absolute/path/to/codex
+   ```
+
+   Restart after changing the service or configuration.
+
+   ```bash
+   systemctl --user restart antigravity-telegram-bridge.service
+   ```
+
+3. From a settings admin’s Telegram account, send these messages one at a time.
+
+   | Message | What to expect |
+   |---|---|
+   | `/agent codex` | The next turn in every chat uses Codex. |
+   | `/mode plan` | Both agents use Plan mode until you change it. |
+   | `/status` | Check the selected agent, model and mode. |
+   | `List the files in this workspace.` | A reply from Codex confirms that the CLI can run a turn. |
+   | `/agent agy` | Return to Antigravity. Plan mode stays selected. |
+
+Send `/mode code` when you want to allow edits again. Use `/reset` to start a fresh conversation with the current agent in this chat. Workspace files and the other agent’s session stay in place.
+
+**Upgrading from per-chat settings** — On the first load without saved global settings, the bridge uses the first configured settings admin who has an existing private chat. It saves global settings in `state.json` across restarts.
 
 ### Configuration
 ```json
@@ -80,6 +109,10 @@ For the full step-by-step guide see `docs/deployment.md`. Day-to-day operations 
     "allowed_chat_ids": [],
     "group_require_mention": false,
     "group_allow_all_members": false
+  },
+  "codex": {
+    "sandbox": true,
+    "system_prompt": ""
   },
   "agy": {
     "chats_root": "",
@@ -133,6 +166,15 @@ For the full step-by-step guide see `docs/deployment.md`. Day-to-day operations 
 | `group_require_mention` | `false` | When `true`, group/supergroup messages (including direct replies to the bot) are ignored unless they explicitly mention `@bot` or `/cmd@bot`. Private DMs still respond directly. |
 | `group_allow_all_members` | `false` | When `true`, any member inside a group listed in `allowed_chat_ids` can `@bot` to chat or generate images (while non-whitelisted groups stay blocked, and empty `allowed_chat_ids` falls back to `allowed_user_ids`). |
 
+#### Key `codex` Options
+
+| Key | Default | Description |
+|---|---|---|
+| `sandbox` | `true` | Code mode uses `workspace-write`. Plan mode always uses `read-only`. |
+| `system_prompt` | `""` | Falls back to `agy.system_prompt`. The bridge syncs instructions to a managed block in the chat’s `AGENTS.md`. |
+
+**Access warning** — Setting `codex.sandbox` to `false` enables `danger-full-access` in Code mode. Anyone allowed to send prompts can then trigger commands with the service account’s filesystem and network access. This includes all members of approved groups when `group_allow_all_members` is enabled.
+
 #### Key `agy` Options
 | Key | Default | Description |
 |---|---|---|
@@ -141,7 +183,7 @@ For the full step-by-step guide see `docs/deployment.md`. Day-to-day operations 
 | `mode` | `"code"` | `"code"` (`--mode accept-edits`) or `"plan"` (`--mode plan --sandbox`). |
 | `auto_compact` | `""` | Passed to `agy` as `AGY_CLI_AUTO_COMPACT_OVERRIDE` (e.g. `"200K"`, `"50%"`). |
 | `model_prefixes` | `[]` | Optional prefix allowlist when syncing models from `agy models`. |
-| `stream_mode` | `true` | Keep a warm `stream-json` worker per chat with live Telegram streaming edits (`false` falls back to one-shot `agy -p`). |
+| `stream_mode` | `true` | Stream progress to Telegram for either agent. With `false`, agy uses one-shot `agy -p` and Codex keeps its app-server worker. |
 | `settings` | `{}` | Inline JSON object passed to `agy --settings`. |
 | `system_prompt` | `""` | Synced into `{chat_dir}/GEMINI.md` inside a managed comment block (preserving user notes outside the markers). |
 | `default_workdir` | `""` | Retained for backwards config compatibility (unused; workspaces are scoped under `chats_root`). |
@@ -153,6 +195,7 @@ For the full step-by-step guide see `docs/deployment.md`. Day-to-day operations 
 | `AGY_TELEGRAM_BOT_TOKEN` | *(unset)* | Bot token override (stripped from all `agy` child processes). |
 | `AGY_BRIDGE_CONFIG` | `./config.json` | Custom path to `config.json` (honored by both daemon and `src.control`). |
 | `AGY_BRIDGE_STATE` | `~/.antigravity/bridge/state.json` | Custom path to persisted state file. |
+| `CODEX_BIN` | `codex` | Codex executable used for turns and quota queries. |
 | `AGY_BIN` | `agy` | Custom path to the `agy` binary. |
 | `AGY_BRIDGE_HEALTH_PORT` | `9099` | Port for `/health` and `/metrics` on `127.0.0.1`. |
 | `AGY_BRIDGE_MEMORY_LIMIT` | `805306368` (768 MiB) | Default RSS limit before `safety.memory.limit_bytes` is applied. |
@@ -166,24 +209,36 @@ For the full step-by-step guide see `docs/deployment.md`. Day-to-day operations 
   * Enable `group_require_mention: true` so the bot only responds when explicitly mentioned with `@bot` or `/cmd@bot` (even when replying to the bot's own messages).
   * In `@BotFather`, enable `/setjoingroups` and disable `/setprivacy` (or make the bot a group admin) so `@bot` mentions are delivered to the bridge.
   * Send `/id@your_bot` in the group to print the group's negative `Chat ID`, then add it to `telegram.allowed_chat_ids`.
-  * Group turns automatically prefix prompts with the sanitized speaker name (`[Name] ...`), reply in-thread (`reply_to_message_id`), deduplicate queue entries per `(chat_id, user_id)`, redact other chats in `/queue`, and restrict mutating commands & settings callbacks to `allowed_user_ids`.
+  * Group turns automatically prefix prompts with the sanitized speaker name (`[Name] ...`), reply in-thread (`reply_to_message_id`), deduplicate queue entries per `(chat_id, user_id)`, redact other chats in `/queue`, and restrict local changes such as `/reset` to `allowed_user_ids`. Global settings and settings buttons require `admin_user_ids`.
 * **Outbound Images (`.bridge-outbox/`) & Replied Media**:
   * Any regular image (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`) written into `{chat_dir}/.bridge-outbox/` during a successful turn is automatically sent back to Telegram (`sendPhoto` up to 10 MiB with `sendDocument` fallback, up to 10 images/turn) and archived to `.bridge-outbox/.sent/` to prevent duplicates.
   * Pending outbox files from failed/timed-out turns are archived before the next turn so stale images never leak into unrelated replies.
   * Replying to an earlier photo or document with `@bot ...` automatically ingests the replied attachment (`[Replied Photo: ...]` / `[Replied File: ...]`) through the same `safety.media` policy — useful for iterative image editing with `agy`'s built-in `image-generator` subagent.
 
 ### Text Commands
-* `/agent [agy|codex]` — Choose an agent with buttons or by name *(settings admins only)*. One selection applies to all groups and private chats from the next turn, including new chats. New installations default to agy. On upgrade, the first configured settings admin with an existing private chat supplies the initial settings. Sessions are separate, but both agents share the chat workspace. Install and sign in to the Codex CLI under the bridge account. The service uses `codex` on PATH or `CODEX_BIN`. Codex returns the final reply, and uses a read-only sandbox in Plan mode or workspace-write in Code mode by default. Setting `codex.sandbox` to `false` runs Code mode with `danger-full-access`. All authorized chat participants can then trigger commands with the bridge account’s filesystem and network access. Plan remains read-only.
-* `/model [model_id]` — Pick an agy model or set the global Codex reasoning effort. Codex is pinned to `gpt-6.3-astra`. Use the buttons or `/model high` to select `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, or `persistent`. `/model default` restores `medium`. The existing turn timeout still applies *(settings admins only)*
-* `/mode [code|plan]` — Switch all chats between Code (`accept-edits`) and Plan (read-only `--sandbox`) mode *(settings admins only)*
+#### Global settings
+
+Only `telegram.admin_user_ids` can use these controls. If omitted, the first user in `allowed_user_ids` is the settings admin.
+
+| Command | Action |
+|---|---|
+| `/agent` | Open the agent picker or switch directly with `/agent codex` or `/agent agy`. |
+| `/model` with agy | Pick a model or send `/model <model_id>`. |
+| `/model` with Codex | Choose reasoning effort for the bridge’s fixed model, `gpt-6.3-astra`. For example, send `/model high` or `/thinking high`. |
+| `/mode` | Select `/mode plan` for read-only work or `/mode code` for edits. |
+| `/settings` | Open the control panel. Its reset button affects only the current chat. |
+
+Codex effort levels accepted by the bridge are `low`, `medium`, `high`, `xhigh`, `max`, `ultra` and `persistent`. Send `/model default` to restore `medium`. The 15-minute turn timeout still applies.
+
+#### Chat commands
+
 * `/usage` — Show remaining quota and reset times for the current agent. `/usege` is also accepted.
-* `/settings` — Inline control panel (agent, model, mode, reset) *(settings admins only)*
 * `/status` / `/info` — Current chat & bridge session summary
 * `/id` — Show current chat ID and user ID (handy for whitelisting group chats)
-* `/reset` — Start a fresh session with the selected agent for this chat *(group: admin-only)*
-* `/image [on|off]` — Show or toggle photo processing for this chat *(toggle in group: admin-only)*
+* `/reset` — Start a fresh session with the selected agent for this chat *(group: allowed users only)*
+* `/image [on|off]` — Show or toggle photo processing for this chat *(toggle in group: allowed users only)*
 * `/files` — List recent inbox uploads
-* `/files clean` — Purge all inbox files for this chat *(group: admin-only)*
+* `/files clean` — Purge all inbox files for this chat *(group: allowed users only)*
 * `/queue` — Show live turn queue status (redacts other chats' previews)
 * `/compact` — Show configured `auto_compact` threshold
 * `/start` / `/help` — Welcome and usage help
@@ -196,8 +251,9 @@ flowchart LR
     Bridge["bridge daemon<br/>Python / systemd --user"]
     Queue["Non-blocking FIFO Queue<br/>+ Owner Priority"]
     Pool["AgyWorkerPool<br/>persistent stream-json<br/>(or one-shot agy -p)"]
-    Workspace["chats/{chat_id}/<br/>GEMINI.md · okf_memory/ · .bridge-inbox/ · .bridge-outbox/"]
-    State[("state.json<br/>atomic chat state")]
+    Codex["CodexWorkerPool<br/>codex app-server"]
+    Workspace["chats/{chat_id}/<br/>AGENTS.md · GEMINI.md · okf_memory/ · .bridge-inbox/ · .bridge-outbox/"]
+    State[("state.json<br/>global settings & chat sessions")]
     Health["health + metrics<br/>127.0.0.1:9099"]
 
     User -->|message / photo / file| TG
@@ -205,6 +261,9 @@ flowchart LR
     Bridge -->|commands & callbacks| TG
     Bridge -->|turns| Queue
     Queue -->|NDJSON stream-json| Pool
+    Queue -->|Codex JSON-RPC| Codex
+    Codex <-->|cwd & rules| Workspace
+    Codex -->|progress & reply| Bridge
     Pool <-->|cwd & rules| Workspace
     Pool -->|live tool/text StreamEvents| Bridge
     Bridge -->|throttled editMessageText / sendMessage / sendPhoto| TG
@@ -216,6 +275,7 @@ flowchart LR
 ### Fault Handling Manual
 | Status / Error | Root Cause | Mitigation |
 | :--- | :--- | :--- |
+| `Could not start Codex` | The service cannot launch the Codex executable. | Check the executable path and permissions under the service account. See [Set up Codex](#set-up-codex). |
 | `ModuleNotFoundError: No module named 'httpx'` | The daemon was started using the global python binary instead of the local virtual environment `.venv`. | Ensure the systemd unit or script runs within the project's virtual environment (`.venv/bin/python`). |
 | Unauthorized / Token Rejected | The Telegram Bot API token is incorrect, expired, or blocked. | Check `CREDENTIALS_DIRECTORY/tg_bot_token`, `AGY_TELEGRAM_BOT_TOKEN`, or `config.json`. |
 | Access Denied (User ID Whitelist) | The Telegram user ID sending messages is not in `allowed_user_ids` (or chat not in `allowed_chat_ids`). | Add your user ID from `@userinfobot` to `config.json` and restart the daemon. |
