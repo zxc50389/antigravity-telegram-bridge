@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
 
 from src.agy_runner import WORKER_POOL, AgyResult, StreamEvent, build_safe_env
+from src.codex_runner import CODEX_WORKER_POOL
 from src.commands import (
     BOT_COMMANDS,
     handle_callback,
@@ -164,14 +165,15 @@ def _ensure_chat_state(state: State, chat_id: int, chats_root: Path) -> ChatStat
     chat_dir = chats_root / str(chat_id)
     chat_dir.mkdir(parents=True, exist_ok=True)
     cs = ChatState(chat_dir=str(chat_dir))
+    state.settings.apply(cs)
     state.chats[chat_id] = cs
     return cs
 
 
-def _format_timeout_reply() -> str:
+def _format_timeout_reply(agent: str = "agy") -> str:
     minutes = AGY_TIMEOUT_S / 60
     return (
-        f"⏱️ agy turn cut off at {minutes:.0f} min.\n\n"
+        f"⏱️ {agent} turn cut off at {minutes:.0f} min.\n\n"
         "• Send a shorter follow-up\n"
         "• Split into smaller steps\n"
         "• /reset to start fresh"
@@ -191,6 +193,7 @@ _TOOL_LABELS: dict[str, str] = {
     "write_file": "Writing file",
     "replace_file_content": "Editing file",
     "edit_file": "Editing file",
+    "image_generation": "Generating image",
     "invoke_subagent": "Running subagent",
 }
 _STREAM_EDIT_INTERVAL_S = 1.2
@@ -308,6 +311,7 @@ async def _do_turn(
     except Exception:
         pass
 
+    agent = cs.agent
     streamer: _TelegramStreamer | None = None
     if cfg.agy.stream_mode:
         streamer = _TelegramStreamer(tg, msg.chat_id, reply_to_message_id=reply_to_id)
@@ -322,14 +326,14 @@ async def _do_turn(
         reply = text or "⚠️ Empty prompt. Please provide text or a supported attachment."
     elif code == 124:
         record_error()
-        reply = _format_timeout_reply()
+        reply = _format_timeout_reply(agent)
     elif code != 0:
         record_error()
         err_detail = f"\n\n{text}" if text and text.strip() else ""
-        reply = f"⚠️ agy error (exit {code}){err_detail}"
+        reply = f"⚠️ {agent} error (exit {code}){err_detail}"
     else:
         record_turn()
-        if not cs.has_session:
+        if agent == "agy":
             cs.has_session = True
         cs.turn_count += 1
         reply = text if (text and text.strip()) else "(empty reply)"
@@ -396,17 +400,22 @@ async def _process_text(
     save_state(state_path, state)
 
     reply_to_id = _group_reply_id(msg)
-    prev_state = (cs.has_session, cs.model, cs.mode)
+    had_session = cs.has_session
+    had_codex_thread = bool(cs.codex_thread)
     first_tok = msg.text.strip().split(maxsplit=1)[0].lower().split("@", 1)[0] if msg.text.strip() else ""
-    if first_tok == "/usage":
+    if first_tok in ("/usage", "/usege"):
         try:
             await tg.send_chat_action(msg.chat_id, "typing")
         except Exception:
             pass
-    reply = await handle_text_command(msg, cs, cfg, queue=_QUEUE)
+    reply = await handle_text_command(
+        msg, cs, cfg, queue=_QUEUE, state=state,
+    )
     if reply is not None:
-        if (cs.has_session, cs.model, cs.mode) != prev_state:
+        if had_session and not cs.has_session:
             await WORKER_POOL.invalidate(cs.chat_dir)
+        if had_codex_thread and not cs.codex_thread:
+            await CODEX_WORKER_POOL.invalidate(cs.chat_dir)
         save_state(state_path, state)
         try:
             await _send_reply(
@@ -474,8 +483,8 @@ async def _process_callback(
             pass
         return
 
-    if is_group_chat(cq.chat_type, cq.chat_id) and not is_authorized_user(cq.user_id, cfg.telegram):
-        LOG.info("drop non-admin group callback user=%s chat=%s", cq.user_id, cq.chat_id)
+    if cq.user_id not in cfg.telegram.settings_admins:
+        LOG.info("drop non-admin settings callback user=%s chat=%s", cq.user_id, cq.chat_id)
         try:
             await tg.answer_callback_query(cq.callback_query_id, text="Admin only")
         except Exception:
@@ -483,10 +492,13 @@ async def _process_callback(
         return
 
     cs = _ensure_chat_state(state, cq.chat_id, chats_root)
-    prev_state = (cs.has_session, cs.model, cs.mode)
-    reply = handle_callback(cq, cs, cfg)
-    if (cs.has_session, cs.model, cs.mode) != prev_state:
+    had_session = cs.has_session
+    had_codex_thread = bool(cs.codex_thread)
+    reply = await handle_callback(cq, cs, cfg, state=state)
+    if had_session and not cs.has_session:
         await WORKER_POOL.invalidate(cs.chat_dir)
+    if had_codex_thread and not cs.codex_thread:
+        await CODEX_WORKER_POOL.invalidate(cs.chat_dir)
     save_state(state_path, state)
 
     try:
@@ -545,10 +557,12 @@ async def run(
         cooldown_seconds=cfg.safety.queue.cooldown_seconds,
     )
     configure_memory_limit(cfg.safety.memory.limit_bytes)
-    register_child_pids_provider(WORKER_POOL.child_pids)
+    register_child_pids_provider(lambda: WORKER_POOL.child_pids() + CODEX_WORKER_POOL.child_pids())
     mem_check_interval = max(1, cfg.safety.memory.check_interval_loops)
     chats_root.mkdir(parents=True, exist_ok=True)
-    state = load_state(state_path, chats_root)
+    state = load_state(state_path, chats_root, admin_ids=cfg.telegram.settings_admins)
+    if state.chats:
+        save_state(state_path, state)  # Persist global settings before the first update.
     tick = 0
     exit_code = 0
     turn_task: asyncio.Task[None] | None = None
@@ -622,12 +636,16 @@ async def run(
                 if tick % mem_check_interval == 0:
                     try:
                         await WORKER_POOL.reap_idle()
+                        await CODEX_WORKER_POOL.reap_idle()
                     except Exception:
                         LOG.exception("reap_idle failed")
                     if not memory_healthy(cfg.safety.memory.limit_bytes):
                         evicted = 0
                         while not memory_healthy(cfg.safety.memory.limit_bytes):
-                            if not await WORKER_POOL.evict_one_idle():
+                            evicted_any = await WORKER_POOL.evict_one_idle()
+                            if not evicted_any:
+                                evicted_any = await CODEX_WORKER_POOL.evict_one_idle()
+                            if not evicted_any:
                                 break
                             evicted += 1
                         if evicted:
@@ -704,6 +722,7 @@ async def run(
             except Exception:
                 LOG.exception("final save_state failed")
             await WORKER_POOL.close_all()
+            await CODEX_WORKER_POOL.close_all()
             if exit_code == 0 and webhook_url and hasattr(tg, "delete_webhook"):
                 try:
                     await tg.delete_webhook()  # type: ignore[attr-defined]

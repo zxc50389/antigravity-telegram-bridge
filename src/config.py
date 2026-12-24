@@ -25,6 +25,11 @@ class TelegramConfig:
     allowed_chat_ids: list[int] = field(default_factory=list)
     group_require_mention: bool = False
     group_allow_all_members: bool = False
+    admin_user_ids: list[int] | None = None
+
+    @property
+    def settings_admins(self) -> list[int]:
+        return self.allowed_user_ids[:1] if self.admin_user_ids is None else self.admin_user_ids
 
 
 @dataclass(frozen=True)
@@ -88,6 +93,8 @@ class Config:
     telegram: TelegramConfig
     agy: AgyConfig
     safety: SafetyConfig = field(default_factory=SafetyConfig)
+    codex_sandbox: bool = True
+    codex_system_prompt: str = ""
 
 
 def load_config(path: Path) -> Config:
@@ -131,6 +138,12 @@ def load_config(path: Path) -> Config:
         )
     if not all(isinstance(x, int) and not isinstance(x, bool) for x in allowed_user_ids):
         raise ConfigError("telegram.allowed_user_ids entries must be integers")
+
+    admin_user_ids = tg_raw.get("admin_user_ids", allowed_user_ids[:1])
+    if not isinstance(admin_user_ids, list) or not admin_user_ids or not all(
+        type(uid) is int and uid > 0 and uid in allowed_user_ids for uid in admin_user_ids
+    ):
+        raise ConfigError("telegram.admin_user_ids must be a non-empty subset of allowed_user_ids")
 
     allowed_chat_ids = tg_raw.get("allowed_chat_ids") or []
     if not isinstance(allowed_chat_ids, list) or not all(
@@ -225,10 +238,26 @@ def load_config(path: Path) -> Config:
     else:
         raise ConfigError("agy.system_prompt must be a string")
 
+    codex_raw = _as_dict(raw.get("codex"), "codex")
+    codex_sandbox = codex_raw.get("sandbox", True)
+    if not isinstance(codex_sandbox, bool):
+        raise ConfigError("codex.sandbox must be a boolean")
+
+    raw_codex_sp = codex_raw.get("system_prompt")
+    if raw_codex_sp is None:
+        codex_system_prompt = ""
+    elif isinstance(raw_codex_sp, str):
+        codex_system_prompt = raw_codex_sp.strip()
+    else:
+        raise ConfigError("codex.system_prompt must be a string")
+
     return Config(
+        codex_sandbox=codex_sandbox,
+        codex_system_prompt=codex_system_prompt,
         telegram=TelegramConfig(
             bot_token=bot_token,
             allowed_user_ids=list(allowed_user_ids),
+            admin_user_ids=admin_user_ids,
             allowed_chat_ids=list(allowed_chat_ids),
             group_require_mention=group_require_mention,
             group_allow_all_members=group_allow_all_members,

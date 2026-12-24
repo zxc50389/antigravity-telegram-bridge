@@ -72,7 +72,7 @@ def attach_memory(
         chat_lines = []
         for cid, cs in scoped_chats.items():
             chat_lines.append(
-                f"| {cid} | {cs.turn_count} turns | session={'active' if cs.has_session else 'fresh'} | mode={cs.mode or 'default'} |"
+                f"| {cid} | {cs.turn_count} turns | session={'active' if cs.session_active else 'fresh'} | mode={cs.mode or 'default'} |"
             )
         session_md = f"""---
 type: status

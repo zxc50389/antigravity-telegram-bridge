@@ -17,6 +17,7 @@ def test_save_then_load_roundtrip(tmp_path: Path) -> None:
     chat_dir = str(tmp_path / "chats" / "123")
     cs = ChatState(chat_dir=chat_dir, has_session=True, model="gemini-2.5-pro", mode="plan", turn_count=5)
     original = State(last_update_id=42, chats={123: cs})
+    original.publish_settings(cs)
     save_state(p, original)
 
     loaded = load_state(p, tmp_path / "chats")
@@ -98,3 +99,18 @@ def test_load_state_keeps_photo_enabled(tmp_path: Path) -> None:
     )
     state = load_state(p, tmp_path / "chats")
     assert state.chats[123].photo_enabled is False
+
+
+def test_global_migration_uses_admin_dm_only(tmp_path):
+    import json
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"chats": {
+        "-12": {"chat_dir": str(tmp_path / "-12"), "agent": "agy", "mode": "code"},
+        "42": {"chat_dir": str(tmp_path / "42"), "agent": "codex", "mode": "plan"},
+    }}))
+    state = load_state(path, tmp_path, admin_ids=[42])
+    assert state.chats[-12].agent == "codex" and state.chats[-12].mode == "plan"
+    assert load_state(path, tmp_path, admin_ids=[99]).settings.mode == ""
+    save_state(path, state)
+    assert "agent" not in json.loads(path.read_text())["chats"]["-12"]
+    assert load_state(path, tmp_path, admin_ids=[99]).settings.agent == "codex"

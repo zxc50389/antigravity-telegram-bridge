@@ -14,14 +14,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from src.agy_runner import build_safe_env
+from src.codex_info import codex_info
 from src.media import clean_inbox, list_inbox
-from src.state import is_valid_model
+from src.state import AGENTS, CODEX_EFFORTS, CODEX_MODEL, DEFAULT_CODEX_EFFORT, is_valid_model
 from src.telegram import InlineKeyboard, is_authorized_user, is_group_chat
 
 if TYPE_CHECKING:
     from src.config import Config
     from src.daemon import _TelegramLike
-    from src.state import ChatState
+    from src.state import ChatState, State
     from src.telegram import CallbackQuery, InboundMessage
 
 LOG = logging.getLogger("antigravity_telegram_bridge")
@@ -51,9 +52,10 @@ MODE_CHOICES: tuple[tuple[str, str], ...] = (
     ("plan", "Plan (read-only sandbox)"),
 )
 BOT_COMMANDS: tuple[dict[str, str], ...] = (
-    {"command": "model", "description": "Pick a model for this chat"},
-    {"command": "usage", "description": "Show model quota usage"},
-    {"command": "reset", "description": "Start a fresh agy session"},
+    {"command": "agent", "description": "Choose agy or Codex for all chats"},
+    {"command": "model", "description": "Pick an agy model or Codex reasoning effort"},
+    {"command": "usage", "description": "Show quota for the current agent"},
+    {"command": "reset", "description": "Start a fresh session"},
 )
 _DEFAULT_TOKEN = "_DEFAULT"
 _ACTIVE_MODEL_CHOICES: tuple[str, ...] = MODEL_CHOICES
@@ -111,25 +113,27 @@ def refresh_model_choices(
 
 WELCOME_TEXT = (
     "👋 Welcome! I'm your Antigravity bridge bot.\n\n"
-    "Send me any message and I'll forward it to the agy CLI. "
+    "Send me any message and I'll forward it to the selected agent. "
     "Each chat has its own session that persists across messages.\n\n"
-    "Commands: /start · /help · /status · /settings · /model · /mode · /reset"
+    "Commands: /start · /help · /status · /settings · /agent · /model · /mode · /reset"
 )
 
 HELP_TEXT = (
     "📖 Antigravity Bridge Help\n\n"
-    "Send any text to chat with agy.\n\n"
+    "Send any text to chat with agy or Codex.\n\n"
     "Commands:\n"
     "/status   — read-only system + chat summary\n"
     "/settings — control panel with buttons\n"
-    "/model    — pick a model (per-chat override)\n"
+    "/agent [agy|codex] — choose an agent for all chats\n"
+    "/model    — pick an agy model or Codex 6.3 reasoning effort\n"
+    "/usage    — show current agent quota\n"
     "/mode     — pick a mode (Code or Plan)\n"
-    "/reset    — fresh agy session for this chat\n"
+    "/reset    — fresh session for this chat\n"
     "/info     — same as /status\n"
     "/image on|off — toggle photo processing\n"
     "/files    — list recent uploads\n"
     "/start, /help — these messages\n\n"
-    "Per-chat overrides take precedence over config.json."
+    "Only settings admins can change the agent, model and mode for all chats."
 )
 
 
@@ -144,8 +148,10 @@ class BridgeReply:
 
 
 def _effective_model(cs: "ChatState", cfg: "Config") -> tuple[str, str]:
+    if cs.agent == "codex":
+        return CODEX_MODEL, "fixed"
     if cs.model:
-        return cs.model, "chat"
+        return cs.model, "global"
     if cfg.agy.model:
         return cfg.agy.model, "config"
     return DEFAULT_MODEL, "default"
@@ -153,14 +159,17 @@ def _effective_model(cs: "ChatState", cfg: "Config") -> tuple[str, str]:
 
 def _effective_mode(cs: "ChatState", cfg: "Config") -> tuple[str, str]:
     if cs.mode:
-        return cs.mode, "chat"
+        return cs.mode, "global"
     return cfg.agy.mode, "config"
 
 
 def render_status(cs: "ChatState", cfg: "Config") -> str:
     model, model_src = _effective_model(cs, cfg)
     mode, mode_src = _effective_mode(cs, cfg)
-    session = "active (resumes next turn)" if cs.has_session else "fresh (next turn starts new)"
+    effort = f"思考度:    {cs.codex_effort}\n" if cs.agent == "codex" else ""
+    if cs.agent == "codex" and mode == "code" and not cfg.codex_sandbox:
+        effort += "⚠️ Codex 沙箱已關閉（主機帳號權限）\n"
+    session = "active (resumes next turn)" if cs.session_active else "fresh (next turn starts new)"
     home = os.path.expanduser("~")
     if cs.chat_dir == home:
         workdir = "~"
@@ -170,7 +179,10 @@ def render_status(cs: "ChatState", cfg: "Config") -> str:
         workdir = cs.chat_dir
     return (
         "🟢 Antigravity Bridge — Status\n"
+        "All chats:\n"
+        f"Agent:      {cs.agent}\n"
         f"Model:      {model}  [{model_src}]\n"
+        f"{effort}"
         f"Mode:       {mode}  [{mode_src}]\n"
         "\n"
         "This chat:\n"
@@ -180,8 +192,29 @@ def render_status(cs: "ChatState", cfg: "Config") -> str:
     )
 
 
+def _render_agent_picker(cs: "ChatState") -> BridgeReply:
+    buttons = [
+        {"text": ("● " if cs.agent == name else "○ ") + name, "callback_data": f"a:{name}"}
+        for name in AGENTS
+    ]
+    return BridgeReply(
+        text=f"Choose an agent for all chats\n\nCurrent: {cs.agent}",
+        keyboard=[buttons, [{"text": "← Back to settings", "callback_data": "nav:settings"}]],
+    )
+
+
+def _select_agent(cs: "ChatState", choice: str, state: "State | None") -> BridgeReply:
+    if choice not in AGENTS:
+        return BridgeReply("Usage: /agent agy or /agent codex")
+    cs.agent = choice
+    if state is not None:
+        state.publish_settings(cs)
+    return BridgeReply(f"Agent: {choice} (all chats)", toast=f"Agent: {choice}")
+
+
 def _settings_keyboard() -> InlineKeyboard:
     return [
+        [{"text": "Change agent", "callback_data": "nav:agent"}],
         [
             {"text": "🤖 Change model", "callback_data": "nav:model"},
             {"text": "🛡 Change mode", "callback_data": "nav:mode"},
@@ -191,17 +224,17 @@ def _settings_keyboard() -> InlineKeyboard:
     ]
 
 
-def _model_keyboard(current_per_chat: str) -> InlineKeyboard:
+def _model_keyboard(current_per_chat: str, choices: tuple[str, ...], prefix: str) -> InlineKeyboard:
     rows: InlineKeyboard = []
-    for m in get_model_choices():
-        cb = f"m:{m}"
+    for m in choices:
+        cb = f"{prefix}:{m}"
         if len(cb.encode("utf-8")) > 64:
             continue
         marker = "● " if m == current_per_chat else "○ "
         rows.append([{"text": marker + m, "callback_data": cb}])
     default_marker = "● " if not current_per_chat else "○ "
     rows.append([
-        {"text": default_marker + "Use config default", "callback_data": f"m:{_DEFAULT_TOKEN}"}
+        {"text": default_marker + "Use default model", "callback_data": f"{prefix}:{_DEFAULT_TOKEN}"}
     ])
     rows.append([{"text": "← Back to settings", "callback_data": "nav:settings"}])
     return rows
@@ -225,17 +258,37 @@ def _render_settings(cs: "ChatState", cfg: "Config") -> BridgeReply:
 
 
 def _render_model_picker(cs: "ChatState", cfg: "Config") -> BridgeReply:
+    if cs.agent == "codex":
+        rows: InlineKeyboard = [
+            [{"text": ("● " if level == cs.codex_effort else "○ ") + level,
+              "callback_data": f"effort:{level}"}]
+            for level in CODEX_EFFORTS
+        ]
+        rows.append([{"text": "← 返回設定", "callback_data": "nav:settings"}])
+        return BridgeReply(
+            f"🤖 {CODEX_MODEL}\n選擇所有聊天室的思考度，目前為 {cs.codex_effort}",
+            keyboard=rows,
+        )
     cur, src = _effective_model(cs, cfg)
     return BridgeReply(
-        text=f"🤖 Choose a model for this chat\n\nCurrent: {cur}  [{src}]",
-        keyboard=_model_keyboard(cs.model),
+        text=f"🤖 Choose an agy model for all chats\n\nCurrent: {cur}  [{src}]",
+        keyboard=_model_keyboard(cs.model, get_model_choices(), "m"),
     )
+
+
+def _select_effort(cs: "ChatState", level: str, state: "State | None") -> BridgeReply:
+    if level not in CODEX_EFFORTS:
+        return BridgeReply(f"Codex 僅支援 {CODEX_MODEL}。請用 /model 選擇思考度。")
+    cs.codex_effort = level
+    if state is not None:
+        state.publish_settings(cs)
+    return BridgeReply(f"✅ 所有聊天室已設定為 {CODEX_MODEL}，思考度 {level}", toast=level)
 
 
 def _render_mode_picker(cs: "ChatState", cfg: "Config") -> BridgeReply:
     cur, src = _effective_mode(cs, cfg)
     return BridgeReply(
-        text=f"🛡 Choose a mode for this chat\n\nCurrent: {cur}  [{src}]",
+        text=f"🛡 Choose a mode for all chats\n\nCurrent: {cur}  [{src}]",
         keyboard=_mode_keyboard(cs.mode),
     )
 
@@ -395,6 +448,29 @@ async def _fetch_usage() -> str:
     return _format_usage_output(out)
 
 
+async def _codex_usage_reply() -> BridgeReply:
+    result = await codex_info("account/rateLimits/read")
+    limits = result.get("rateLimits") or (result.get("rateLimitsByLimitId") or {}).get("codex") or {}
+    lines = ["📊 Codex — quota remaining"]
+    now = datetime.now(timezone.utc)
+    for key in ("primary", "secondary"):
+        window = limits.get(key) or {}
+        used = window.get("usedPercent")
+        if not isinstance(used, (int, float)):
+            continue
+        minutes = window.get("windowDurationMins")
+        label = {300: "5 hours", 10080: "Weekly"}.get(minutes, f"{minutes} min" if minutes else key)
+        dot, bar, pct = _usage_bar(str(max(0, 100 - used)))
+        lines.append(f"{label}  {dot} {bar} {pct}")
+        reset = window.get("resetsAt")
+        if isinstance(reset, (int, float)) and reset > 0:
+            stamp = datetime.fromtimestamp(reset, timezone.utc)
+            lines.append(f"Resets in {_format_reset_countdown(stamp.isoformat(), now=now)}")
+    if len(lines) == 1:
+        return BridgeReply("⚠️ Codex quota unavailable. Check Codex login and account limits.")
+    return BridgeReply("\n".join(lines))
+
+
 async def render_usage_reply() -> BridgeReply:
     """Fetch quota usage and return a formatted BridgeReply."""
     text = await _fetch_usage()
@@ -421,8 +497,9 @@ async def handle_text_command(
     cfg: "Config",
     *,
     queue: Any | None = None,
+    state: "State | None" = None,
 ) -> BridgeReply | None:
-    """Return a reply for a slash command, else None (forward to agy)."""
+    """Return a reply for a slash command, else None (forward to the selected agent)."""
     stripped = msg.text.strip()
     if not stripped:
         return None
@@ -430,7 +507,9 @@ async def handle_text_command(
     cmd = parts[0].lower().split("@", 1)[0]
     args = parts[1].strip() if len(parts) > 1 else ""
 
-    if cmd == "/usage":
+    if cmd in ("/usage", "/usege"):
+        if cs.agent == "codex":
+            return await _codex_usage_reply()
         return await render_usage_reply()
 
     if cmd == "/start":
@@ -441,33 +520,42 @@ async def handle_text_command(
         return BridgeReply(f"🆔 Chat ID: {msg.chat_id}\n👤 User ID: {msg.user_id}")
     if cmd in ("/status", "/info"):
         return BridgeReply(render_status(cs, cfg))
+    if cmd == "/thinking" and cs.agent == "codex":
+        cmd = "/model"
+    if cmd in ("/settings", "/agent", "/model", "/mode") and msg.user_id not in cfg.telegram.settings_admins:
+        return BridgeReply(_ADMIN_ONLY_REPLY)
     if cmd == "/settings":
-        if _is_group_admin_blocked(msg, cfg):
-            return BridgeReply(_ADMIN_ONLY_REPLY)
         return _render_settings(cs, cfg)
+    if cmd == "/agent":
+        return _select_agent(cs, args.lower(), state) if args else _render_agent_picker(cs)
     if cmd == "/model":
-        if _is_group_admin_blocked(msg, cfg):
-            return BridgeReply(_ADMIN_ONLY_REPLY)
+        if cs.agent == "codex":
+            level = args.lower().removeprefix(CODEX_MODEL + " ").strip()
+            if not level or level == CODEX_MODEL:
+                return _render_model_picker(cs, cfg)
+            return _select_effort(cs, DEFAULT_CODEX_EFFORT if level == "default" else level, state)
         if args:
-            if is_valid_model(args):
-                cs.model = args
-                return BridgeReply(f"🤖 Model set to {args}")
-            return BridgeReply(f"⚠️ Unsupported model: {args}")
+            if not is_valid_model(args):
+                return BridgeReply(f"⚠️ Unsupported model: {args}")
+            cs.model = args
+            if state is not None:
+                state.publish_settings(cs)
+            return BridgeReply(f"🤖 Model set to {args} for all chats")
         return _render_model_picker(cs, cfg)
     if cmd == "/mode":
-        if _is_group_admin_blocked(msg, cfg):
-            return BridgeReply(_ADMIN_ONLY_REPLY)
         if args:
             mode_val = args.lower()
             if mode_val in {"code", "plan"}:
                 cs.mode = mode_val
-                return BridgeReply(f"🛡 Mode set to {mode_val}")
+                if state is not None:
+                    state.publish_settings(cs)
+                return BridgeReply(f"🛡 Mode set to {mode_val} for all chats")
             return BridgeReply(f"⚠️ Unsupported mode: {args}")
         return _render_mode_picker(cs, cfg)
     if cmd == "/reset":
         if _is_group_admin_blocked(msg, cfg):
             return BridgeReply(_ADMIN_ONLY_REPLY)
-        cs.has_session = False
+        cs.reset_session()
         return BridgeReply("🧹 Session reset. The next message starts fresh.")
     if cmd == "/thinking":
         mode = args.lower()
@@ -518,37 +606,49 @@ async def handle_text_command(
     return None
 
 
-def handle_callback(
+async def handle_callback(
     cq: "CallbackQuery",
     cs: "ChatState",
     cfg: "Config",
+    *, state: "State | None" = None,
 ) -> BridgeReply:
     """Handle inline-keyboard button taps. Always returns a reply to render."""
     data = cq.data
+    if cq.user_id not in cfg.telegram.settings_admins:
+        return BridgeReply(_ADMIN_ONLY_REPLY, toast="Admin only")
 
     if data == "nav:status":
         return BridgeReply(render_status(cs, cfg))
     if data == "nav:settings":
         return _render_settings(cs, cfg)
+    if data == "nav:agent":
+        return _render_agent_picker(cs)
+    if data.startswith("a:"):
+        return _select_agent(cs, data[2:], state)
     if data == "nav:model":
         return _render_model_picker(cs, cfg)
     if data == "nav:mode":
         return _render_mode_picker(cs, cfg)
     if data == "R":
-        cs.has_session = False
+        cs.reset_session()
         rep = _render_settings(cs, cfg)
         return BridgeReply(text=rep.text, keyboard=rep.keyboard, toast="Session reset")
 
-    if data.startswith("m:"):
+    if data.startswith("effort:") and cs.agent == "codex":
+        return _select_effort(cs, data.removeprefix("effort:"), state)
+    if data.startswith("c:") and cs.agent == "codex":
+        # Old Codex model buttons can only open the new picker.
+        return _render_model_picker(cs, cfg)
+    if data.startswith("m:") and cs.agent == "agy":
         choice = data[2:]
         if choice == _DEFAULT_TOKEN:
-            cs.model = ""
-            toast = "Using config default"
-        elif choice in get_model_choices():
-            cs.model = choice
-            toast = f"Model: {choice}"
-        else:
-            toast = "Unknown choice"
+            choice = ""
+        elif choice not in get_model_choices():
+            return BridgeReply("⚠️ Model unavailable. Try /model again.")
+        cs.model = choice
+        if state is not None:
+            state.publish_settings(cs)
+        toast = f"Model: {choice}" if choice else "Using config default"
         rep = _render_settings(cs, cfg)
         return BridgeReply(text=rep.text, keyboard=rep.keyboard, toast=toast)
 
@@ -563,6 +663,8 @@ def handle_callback(
             toast = f"Mode: {choice}"
         else:
             toast = "Unknown choice"
+        if state is not None:
+            state.publish_settings(cs)
         rep = _render_settings(cs, cfg)
         return BridgeReply(text=rep.text, keyboard=rep.keyboard, toast=toast)
 

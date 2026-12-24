@@ -76,6 +76,7 @@ For the full step-by-step guide see `docs/deployment.md`. Day-to-day operations 
   "telegram": {
     "bot_token": "1234567890:...",
     "allowed_user_ids": [123456789],
+    "admin_user_ids": [123456789],
     "allowed_chat_ids": [],
     "group_require_mention": false,
     "group_allow_all_members": false
@@ -126,7 +127,8 @@ For the full step-by-step guide see `docs/deployment.md`. Day-to-day operations 
 | Key | Default | Description |
 |---|---|---|
 | `bot_token` | *(required)* | Bot token from `@BotFather` (overridden by `CREDENTIALS_DIRECTORY/tg_bot_token` or `AGY_TELEGRAM_BOT_TOKEN`). |
-| `allowed_user_ids` | *(required, non-empty)* | Admin Telegram user IDs (default-deny). In groups, only these users can run mutating admin commands (`/model`, `/mode`, `/reset`, `/settings`, `/image on\|off`, `/files clean`) or tap settings buttons. |
+| `allowed_user_ids` | *(required, non-empty)* | Trusted Telegram user IDs for bot access and local chat controls. |
+| `admin_user_ids` | First allowed user | Non-empty subset of `allowed_user_ids`. Only these users can use `/settings`, change the global agent, models and mode, or tap settings buttons. Telegram group admin status grants no extra access. |
 | `allowed_chat_ids` | `[]` | Optional chat ID allowlist (e.g. negative group chat IDs `-100...`). When `group_allow_all_members` is `true`, listing negative group IDs keeps private DMs working for `allowed_user_ids`. |
 | `group_require_mention` | `false` | When `true`, group/supergroup messages (including direct replies to the bot) are ignored unless they explicitly mention `@bot` or `/cmd@bot`. Private DMs still respond directly. |
 | `group_allow_all_members` | `false` | When `true`, any member inside a group listed in `allowed_chat_ids` can `@bot` to chat or generate images (while non-whitelisted groups stay blocked, and empty `allowed_chat_ids` falls back to `allowed_user_ids`). |
@@ -135,7 +137,7 @@ For the full step-by-step guide see `docs/deployment.md`. Day-to-day operations 
 | Key | Default | Description |
 |---|---|---|
 | `chats_root` | `~/.antigravity/bridge/chats` | Root directory where per-chat workspaces (`<chat_id>/`) are created. |
-| `model` | `""` (`gemini-4-neon-high`) | Default model slug for all chats (overridable per chat via `/model`). |
+| `model` | `""` (`gemini-4-neon-high`) | Default model slug for all chats (overridable globally via `/model`). |
 | `mode` | `"code"` | `"code"` (`--mode accept-edits`) or `"plan"` (`--mode plan --sandbox`). |
 | `auto_compact` | `""` | Passed to `agy` as `AGY_CLI_AUTO_COMPACT_OVERRIDE` (e.g. `"200K"`, `"50%"`). |
 | `model_prefixes` | `[]` | Optional prefix allowlist when syncing models from `agy models`. |
@@ -171,13 +173,14 @@ For the full step-by-step guide see `docs/deployment.md`. Day-to-day operations 
   * Replying to an earlier photo or document with `@bot ...` automatically ingests the replied attachment (`[Replied Photo: ...]` / `[Replied File: ...]`) through the same `safety.media` policy — useful for iterative image editing with `agy`'s built-in `image-generator` subagent.
 
 ### Text Commands
-* `/model [model_id]` — Pick a model via inline keyboard, or set a model slug directly for this chat *(group: admin-only)*
-* `/mode [code|plan]` — Switch between Code (`accept-edits`) and Plan (read-only `--sandbox`) mode *(group: admin-only)*
-* `/usage` — Show Antigravity model quota usage with HTML progress bars and reset countdown
-* `/settings` — Inline control panel (model, mode, reset) *(group: admin-only)*
+* `/agent [agy|codex]` — Choose an agent with buttons or by name *(settings admins only)*. One selection applies to all groups and private chats from the next turn, including new chats. New installations default to agy. On upgrade, the first configured settings admin with an existing private chat supplies the initial settings. Sessions are separate, but both agents share the chat workspace. Install and sign in to the Codex CLI under the bridge account. The service uses `codex` on PATH or `CODEX_BIN`. Codex returns the final reply, and uses a read-only sandbox in Plan mode or workspace-write in Code mode by default. Setting `codex.sandbox` to `false` runs Code mode with `danger-full-access`. All authorized chat participants can then trigger commands with the bridge account’s filesystem and network access. Plan remains read-only.
+* `/model [model_id]` — Pick an agy model or set the global Codex reasoning effort. Codex is pinned to `gpt-6.3-astra`. Use the buttons or `/model high` to select `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, or `persistent`. `/model default` restores `medium`. The existing turn timeout still applies *(settings admins only)*
+* `/mode [code|plan]` — Switch all chats between Code (`accept-edits`) and Plan (read-only `--sandbox`) mode *(settings admins only)*
+* `/usage` — Show remaining quota and reset times for the current agent. `/usege` is also accepted.
+* `/settings` — Inline control panel (agent, model, mode, reset) *(settings admins only)*
 * `/status` / `/info` — Current chat & bridge session summary
 * `/id` — Show current chat ID and user ID (handy for whitelisting group chats)
-* `/reset` — Start a fresh `agy` project session for this chat *(group: admin-only)*
+* `/reset` — Start a fresh session with the selected agent for this chat *(group: admin-only)*
 * `/image [on|off]` — Show or toggle photo processing for this chat *(toggle in group: admin-only)*
 * `/files` — List recent inbox uploads
 * `/files clean` — Purge all inbox files for this chat *(group: admin-only)*

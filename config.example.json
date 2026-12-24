@@ -6,6 +6,7 @@
     "group_require_mention": false,
     "group_allow_all_members": false
   },
+  "codex": {"sandbox": true},
   "agy": {
     "chats_root": "",
     "default_workdir": "",

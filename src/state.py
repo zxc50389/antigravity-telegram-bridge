@@ -1,8 +1,8 @@
 """Atomic JSON-backed bridge state at ~/.antigravity/bridge/state.json.
 
 Per-chat state tracks the chat working directory, whether a session exists,
-model/mode overrides, and turn count. agy resumes sessions by cwd/project,
-so we do not store opaque session UUIDs.
+and turn count. Agent, models and mode are global. agy resumes sessions by cwd/project,
+while Codex resumes by thread UUID.
 """
 from __future__ import annotations
 
@@ -17,10 +17,20 @@ from pathlib import Path
 # no '..'). Real chat_ids are integers, so the dir name is the stringified id.
 _CHAT_DIR_RE = re.compile(r"^-?[0-9]+$")
 
-# Per-chat overrides have to be argv-safe. The regex rejects any character
+# Model overrides have to be argv-safe. The regex rejects any character
 # that's not strictly needed for valid model identifiers (e.g. "gemini-3.5-flash").
 # Crucially it forbids a leading `-` so a tampered state file can't inject flags.
 _MODEL_RE = re.compile(r"^[a-zA-Z0-9._][a-zA-Z0-9._\-]*$")
+
+AGENTS = ("agy", "codex")
+CODEX_MODEL = "gpt-6.3-astra"
+CODEX_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+DEFAULT_CODEX_EFFORT = "medium"
+
+
+def safe_codex_effort(value: object) -> str:
+    return value if isinstance(value, str) and value in CODEX_EFFORTS else DEFAULT_CODEX_EFFORT
+
 
 _ALLOWED_MODES = frozenset({"", "code", "plan"})
 
@@ -34,11 +44,53 @@ class ChatState:
     photo_enabled: bool = True  # toggle for photo processing
     turn_count: int = 0  # successful turns served on this chat
 
+    agent: str = "agy"
+    codex_thread: str = ""
+    codex_effort: str = DEFAULT_CODEX_EFFORT
+
+    @property
+    def session_active(self) -> bool:
+        return bool(self.codex_thread) if self.agent == "codex" else self.has_session
+
+    def reset_session(self) -> None:
+        if self.agent == "codex":
+            self.codex_thread = ""
+        else:
+            self.has_session = False
+
+
+def valid_thread(value: object) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(
+        r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value
+    ))
+
+
+@dataclass
+class GlobalSettings:
+    agent: str = "agy"
+    model: str = ""
+    codex_effort: str = DEFAULT_CODEX_EFFORT
+    mode: str = ""
+
+    @classmethod
+    def from_chat(cls, cs: ChatState) -> GlobalSettings:
+        return cls(cs.agent, cs.model, cs.codex_effort, cs.mode)
+
+    def apply(self, cs: ChatState) -> None:
+        cs.agent, cs.model = self.agent, self.model
+        cs.codex_effort, cs.mode = self.codex_effort, self.mode
+
 
 @dataclass
 class State:
     last_update_id: int = 0
     chats: dict[int, ChatState] = field(default_factory=dict)
+    settings: GlobalSettings = field(default_factory=GlobalSettings)
+
+    def publish_settings(self, source: ChatState) -> None:
+        self.settings = GlobalSettings.from_chat(source)
+        for chat in self.chats.values():
+            self.settings.apply(chat)
 
 
 def is_valid_model(name: str) -> bool:
@@ -87,6 +139,9 @@ def _safe_chat_state(chats_root: Path, raw: dict) -> ChatState | None:
         return None
     return ChatState(
         chat_dir=str(p),
+        agent=raw["agent"] if raw.get("agent") in AGENTS else "agy",
+        codex_effort=safe_codex_effort(raw.get("codex_effort")),
+        codex_thread=raw["codex_thread"] if valid_thread(raw.get("codex_thread")) else "",
         has_session=bool(raw.get("has_session", False)),
         model=_safe_model(raw.get("model", "")),
         mode=_safe_mode(raw.get("mode", "")),
@@ -95,7 +150,7 @@ def _safe_chat_state(chats_root: Path, raw: dict) -> ChatState | None:
     )
 
 
-def load_state(path: Path, chats_root: Path) -> State:
+def load_state(path: Path, chats_root: Path, *, admin_ids: list[int] | None = None) -> State:
     if not path.exists():
         return State()
     try:
@@ -126,7 +181,26 @@ def load_state(path: Path, chats_root: Path) -> State:
             last_update_id = max(0, int(raw_uid))
         except (TypeError, ValueError):
             last_update_id = 0
+    # Migrate legacy overrides from a settings admin's private chat only.
+    saved = raw.get("global_settings")
+    settings = GlobalSettings()
+    if isinstance(saved, dict):
+        settings = GlobalSettings(
+            agent=saved["agent"] if saved.get("agent") in AGENTS else "agy",
+            model=_safe_model(saved.get("model")),
+            codex_effort=safe_codex_effort(saved.get("codex_effort")),
+            mode=_safe_mode(saved.get("mode")),
+        )
+    else:
+        for uid in admin_ids or []:
+            if uid in chats:
+                settings = GlobalSettings.from_chat(chats[uid])
+                break
+    for chat in chats.values():
+        settings.apply(chat)
+
     return State(
+        settings=settings,
         last_update_id=last_update_id,
         chats=chats,
     )
@@ -135,9 +209,16 @@ def load_state(path: Path, chats_root: Path) -> State:
 def save_state(path: Path, state: State) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
+    chats_payload: dict[str, object] = {}
+    for k, v in state.chats.items():
+        entry = asdict(v)
+        for key in GlobalSettings.__dataclass_fields__:
+            entry.pop(key)
+        chats_payload[str(k)] = entry
     payload = {
+        "global_settings": asdict(state.settings),
         "last_update_id": state.last_update_id,
-        "chats": {str(k): asdict(v) for k, v in state.chats.items()},
+        "chats": chats_payload,
     }
     tmp.write_text(json.dumps(payload, indent=2))
     os.replace(tmp, path)

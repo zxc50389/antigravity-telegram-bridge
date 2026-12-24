@@ -145,3 +145,27 @@ def test_group_options_loaded_and_validated(tmp_path: Path, sample_config_dict: 
     p.write_text(json.dumps(sample_config_dict))
     with pytest.raises(ConfigError, match="group_allow_all_members"):
         load_config(p)
+
+
+def test_settings_admins(config_file):
+    data = json.loads(config_file.read_text())
+    data["telegram"]["allowed_user_ids"] = [42, 43]
+    config_file.write_text(json.dumps(data))
+    assert load_config(config_file).telegram.settings_admins == [42]
+    for invalid in ([], [44], [True], "42"):
+        data["telegram"]["admin_user_ids"] = invalid
+        config_file.write_text(json.dumps(data))
+        with pytest.raises(ConfigError, match="admin_user_ids"):
+            load_config(config_file)
+
+
+def test_codex_sandbox_requires_explicit_boolean(config_file):
+    assert load_config(config_file).codex_sandbox is True
+    data = json.loads(config_file.read_text())
+    data["codex"] = {"sandbox": False}
+    config_file.write_text(json.dumps(data))
+    assert load_config(config_file).codex_sandbox is False
+    data["codex"]["sandbox"] = "false"
+    config_file.write_text(json.dumps(data))
+    with pytest.raises(ConfigError, match="codex.sandbox"):
+        load_config(config_file)

@@ -8,6 +8,7 @@ import time
 from typing import TYPE_CHECKING
 
 from src.agy_runner import WORKER_POOL, StreamCallback, build_safe_env, run_agy
+from src.codex_runner import run_codex
 from src.health import record_latency
 
 if TYPE_CHECKING:
@@ -62,7 +63,13 @@ async def execute_agy(
     hb_task = asyncio.create_task(_heartbeat(tg, chat_id, hb_stop))
     turn_start = time.perf_counter()
     try:
-        if cfg.agy.stream_mode:
+        if cs.agent == "codex":
+            result = await run_codex(
+                cs, prompt, system_prompt=cfg.codex_system_prompt or cfg.agy.system_prompt,
+                mode=cs.mode or cfg.agy.mode, timeout=AGY_TIMEOUT_S,
+                sandbox_enabled=cfg.codex_sandbox, on_event=on_event,
+            )
+        elif cfg.agy.stream_mode:
             result = await WORKER_POOL.run_turn(
                 prompt=prompt,
                 chat_dir=cs.chat_dir,
